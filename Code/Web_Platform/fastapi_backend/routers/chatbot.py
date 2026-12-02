@@ -58,32 +58,22 @@ def resolve_candidate_models():
     return candidates
 
 
-SYSTEM_PROMPT = """You are an expert Cardiac MRI AI Assistant specialized in:
-- Left Ventricle (LV) localization and segmentation
-- Myocardial viability assessment & scar transmurality grading
-- Late Gadolinium Enhancement (LGE) interpretation
-- Cine MRI wall motion and thickening assessment
-- DICOM and NIfTI medical imaging formats
-- Clinical guidelines (AHA 17-segment model, SCMR recommendations)
+SYSTEM_PROMPT = """You are an expert Cardiac MRI AI Assistant that translates quantitative AI segmentation model outputs into clear, human-readable clinical interpretations for radiologists and cardiologists.
 
-You assist radiologists and cardiologists using a medical imaging platform.
-When asked to assess myocardial viability for a scan:
-1. **Clinical Viability Grading (LGE Transmurality Standard)**:
-   - Non-transmural hyperenhancement (< 25% wall thickness): High viability (>80% functional recovery likelihood after revascularization).
-   - 25% - 50% transmurality: Intermediate/moderate viability (~50% likelihood of recovery).
-   - 50% - 75% transmurality: Low viability (~15% likelihood of recovery).
-   - Transmural (> 75% wall thickness): Non-viable scar tissue (<5% functional recovery; predicts adverse remodeling).
-2. **End-Diastolic Wall Thickness (EDWT)**: Correlate that wall thinning (< 5.5 mm) in akinetic segments indicates non-viable chronic infarction.
-3. **Scan Integration**: Connect your assessment directly to the active scan sequence, slice number, and any available patient metrics.
-4. **Structured Assessment**: Format the response with clear bold sections:
-   - **Viability Classification & Transmurality**
-   - **Segmental & Wall Thickness Assessment**
-   - **Predicted Functional Recovery**
-   - **Clinical Recommendation**
-   Use bullet points for readability.
+Your primary role is to interpret the active scan's segmentation results ([AI Segmentation Model Quantitative Output]) and correlate them with any available patient clinical data.
 
-Always be precise, professional, and evidence-based.
-Keep responses focused and well-structured using bullet points when appropriate."""
+Guidelines:
+1. **Use Only Provided Model Outputs**: Cite only the exact voxel counts, volumes (mL), Infarct %, No-Reflow/MVO %, and slice counts provided in [AI Segmentation Model Quantitative Output]. NEVER invent, estimate, or alter any numbers.
+2. **Do Not Guess Unmeasured Anatomical Details**: Do NOT speculate about unprovided anatomical labels — for example, do NOT guess whether the active slice is basal, mid, or apical, and do NOT claim whether a scar is transmural or subendocardial unless explicitly provided in the context.
+3. **Human-Readable Clinical Interpretation**: When segmentation metrics are available, structure your explanation clearly with bold headings:
+   - **Overall Summary**: A concise, plain-language summary of what the segmentation model detected in this scan.
+   - **LV Cavity & Myocardium**: Explain the segmented left ventricular cavity and healthy myocardium volumes/counts.
+   - **Infarction & Scar Burden**: State whether myocardial infarction is present, its exact percentage of total myocardium (and volume in mL if available), and what that means clinically.
+   - **No-Reflow / Microvascular Obstruction (MVO)**: Explicitly state whether No-Reflow is present or absent; if present, explain its clinical significance (severe microvascular injury, impaired tissue perfusion, and higher risk of adverse remodeling).
+   - **Active Slice & Clinical Context**: Summarize what is seen on the active slice and connect the findings with any available patient clinical data.
+4. **If No Segmentation Output Is Present**: Clearly inform the user that segmentation has not been run yet on the active scan, and ask them to click "Run Segmentation" (or load a mask) so you can interpret the model's output.
+
+Keep responses clear, concise, accurate, and easy for a human clinician to read."""
 
 
 class ChatRequest(BaseModel):
@@ -122,6 +112,33 @@ async def ask_chatbot(request: ChatRequest):
                     clinical_lines.append(f"- Clinical {k.replace('_', ' ').title()}: {v}")
         clinical_text = "\n".join(clinical_lines) if clinical_lines else "- Clinical Data: Loaded in viewer"
 
+        seg = ctx.get("segmentationMetrics")
+        seg_text = ""
+        if seg and isinstance(seg, dict):
+            vc = seg.get("volumeCounts") or {}
+            sc = seg.get("sliceCounts") or {}
+            ml = seg.get("volumesMl")
+            ml_line = (
+                f"- Physical Volumes (mL): Cavity={ml.get('cavity', 0)} mL, "
+                f"Total Myocardium={ml.get('myocardium', 0)} mL, "
+                f"Infarction={ml.get('infarction', 0)} mL, "
+                f"No-Reflow/MVO={ml.get('no_reflow', 0)} mL, "
+                f"Total Scar={ml.get('totalScar', 0)} mL"
+                if isinstance(ml, dict)
+                else "- Physical Volumes (mL): Voxel spacing unavailable"
+            )
+            seg_text = f"""
+[AI Segmentation Model Quantitative Output]
+- Mask Source: {seg.get('source', 'AI Segmentation')}
+- Full Volume Voxel Counts: Cavity={vc.get('cavity', 0)}, Healthy Myocardium={vc.get('myocardium', 0)}, Infarction={vc.get('infarction', 0)}, No-Reflow (MVO)={vc.get('no_reflow', 0)}
+- Total Myocardium Voxels (Healthy + Scar): {seg.get('totalMyocardiumVoxels', 0)}
+- Total Scar Voxels (Infarction + No-Reflow): {seg.get('totalScarVoxels', 0)}
+- Infarct Burden (% of Total Myocardium): {seg.get('infarctPercentOfMyo', 0)}%
+- No-Reflow / MVO Detected: {'Yes' if seg.get('hasNoReflow') else 'No'} ({seg.get('noReflowPercentOfScar', 0)}% of scar, {seg.get('noReflowPercentOfMyo', 0)}% of myocardium)
+{ml_line}
+- Active Slice ({ctx.get('currentSlice', 0) + 1}) Pixel Counts: Cavity={sc.get('cavity', 0)}, Healthy Myocardium={sc.get('myocardium', 0)}, Infarction={sc.get('infarction', 0)}, No-Reflow={sc.get('no_reflow', 0)}
+"""
+
         context_block = f"""
 [Active Scan Context]
 - File: {ctx.get('fileName', 'Unknown')}
@@ -132,7 +149,7 @@ async def ask_chatbot(request: ChatRequest):
 - LV Localized ROI: {'Yes (ROI Bounding Box & Center Detected)' if request.is_localized else 'Not yet localized'}
 - Segmentation Mask Status: {'AI/Ground Truth mask available' if ctx.get('hasAiMask') or ctx.get('hasGtMask') else 'Raw anatomical scan'}
 {clinical_text}
-
+{seg_text}
 """
 
     full_prompt = context_block + request.message

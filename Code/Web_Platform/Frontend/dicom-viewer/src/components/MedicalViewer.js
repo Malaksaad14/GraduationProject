@@ -645,6 +645,101 @@ export default function MedicalViewer() {
     const activeAiMask = currentSeriesObj?.aiMask || null;
     const hasAiMask = Boolean(activeAiMask);
 
+    // ── Deterministic Segmentation Metrics for AI Chatbot Interpretation ──────
+    const segmentationMetrics = useMemo(() => {
+        if (!parsedOriginal) return null;
+
+        const countSlice = (arr, target) => {
+            if (!arr) return;
+            for (let i = 0; i < arr.length; i++) {
+                const v = Math.round(arr[i]);
+                if (v === 1) target.cavity++;
+                else if (v === 2) target.myocardium++;
+                else if (v === 3) target.infarction++;
+                else if (v === 4) target.no_reflow++;
+            }
+        };
+
+        const emptyCounts = () => ({ cavity: 0, myocardium: 0, infarction: 0, no_reflow: 0 });
+        const volumeCounts = emptyCounts();
+        const sliceCounts = emptyCounts();
+        let source = null;
+
+        if (brushMaskData && brushMaskData.size > 0) {
+            source = 'Brush-Edited Mask';
+            for (const arr of brushMaskData.values()) {
+                countSlice(arr, volumeCounts);
+            }
+            countSlice(brushMaskData.get(currentSlice), sliceCounts);
+        } else if (activeAiMask && (selectedMaskType === 'ai' || !activeGtMask)) {
+            source = 'AI Segmentation (nnU-Net)';
+            if (activeAiMask.labelCounts) {
+                volumeCounts.cavity = activeAiMask.labelCounts.cavity || 0;
+                volumeCounts.myocardium = activeAiMask.labelCounts.myocardium || 0;
+                volumeCounts.infarction = activeAiMask.labelCounts.infarction || 0;
+                volumeCounts.no_reflow = activeAiMask.labelCounts.no_reflow || 0;
+            } else if (activeAiMask.parsed) {
+                const nSlices = activeAiMask.parsed.numSlices || 1;
+                for (let s = 0; s < nSlices; s++) {
+                    countSlice(activeAiMask.parsed.getSliceData(s, 0), volumeCounts);
+                }
+            }
+            if (activeAiMask.parsed) {
+                const mSlice = Math.min(currentSlice, (activeAiMask.parsed.numSlices || 1) - 1);
+                const mTime = Math.min(currentTimeFrame, (activeAiMask.parsed.numTimeFrames || 1) - 1);
+                countSlice(activeAiMask.parsed.getSliceData(mSlice, mTime), sliceCounts);
+            }
+        } else if (activeGtMask?.parsed) {
+            source = 'Ground Truth / Uploaded Mask';
+            const nSlices = activeGtMask.parsed.numSlices || 1;
+            for (let s = 0; s < nSlices; s++) {
+                countSlice(activeGtMask.parsed.getSliceData(s, 0), volumeCounts);
+            }
+            const mSlice = Math.min(currentSlice, nSlices - 1);
+            const mTime = Math.min(currentTimeFrame, (activeGtMask.parsed.numTimeFrames || 1) - 1);
+            countSlice(activeGtMask.parsed.getSliceData(mSlice, mTime), sliceCounts);
+        }
+
+        if (!source) return null;
+
+        const totalMyo = volumeCounts.myocardium + volumeCounts.infarction + volumeCounts.no_reflow;
+        const totalScar = volumeCounts.infarction + volumeCounts.no_reflow;
+        const infarctPercentOfMyo = totalMyo > 0 ? +((totalScar / totalMyo) * 100).toFixed(1) : 0;
+        const noReflowPercentOfScar = totalScar > 0 ? +((volumeCounts.no_reflow / totalScar) * 100).toFixed(1) : 0;
+        const noReflowPercentOfMyo = totalMyo > 0 ? +((volumeCounts.no_reflow / totalMyo) * 100).toFixed(1) : 0;
+
+        // Compute physical volume in mL if voxel spacing (mm) is available
+        let volumesMl = null;
+        const voxelStr = parsedOriginal.metadata?.VoxelSizes || '';
+        const match = voxelStr.match(/([\d.]+)\s*×\s*([\d.]+)\s*×\s*([\d.]+)/);
+        if (match) {
+            const voxelVolMl = (parseFloat(match[1]) * parseFloat(match[2]) * parseFloat(match[3])) / 1000;
+            if (voxelVolMl > 0) {
+                volumesMl = {
+                    cavity: +(volumeCounts.cavity * voxelVolMl).toFixed(2),
+                    myocardium: +(totalMyo * voxelVolMl).toFixed(2),
+                    infarction: +(volumeCounts.infarction * voxelVolMl).toFixed(2),
+                    no_reflow: +(volumeCounts.no_reflow * voxelVolMl).toFixed(2),
+                    totalScar: +(totalScar * voxelVolMl).toFixed(2),
+                };
+            }
+        }
+
+        return {
+            source,
+            volumeCounts,
+            sliceCounts,
+            totalMyocardiumVoxels: totalMyo,
+            totalScarVoxels: totalScar,
+            infarctPercentOfMyo,
+            noReflowPercentOfScar,
+            noReflowPercentOfMyo,
+            hasInfarction: totalScar > 0,
+            hasNoReflow: volumeCounts.no_reflow > 0,
+            volumesMl,
+        };
+    }, [parsedOriginal, brushMaskData, activeAiMask, activeGtMask, selectedMaskType, currentSlice, currentTimeFrame]);
+
     // ── Render Canvases ────────────────────────────────────────────────────────
     const renderViews = useCallback(() => {
         if (!parsedOriginal) return;
@@ -2548,6 +2643,7 @@ export default function MedicalViewer() {
                             patientName: patientStudyName || 'Patient Study',
                             hasAiMask: Boolean(currentSeriesObj?.aiMask),
                             hasGtMask: Boolean(activeGtMask || currentSeriesObj?.hasGtMask),
+                            segmentationMetrics,
                             clinicalData: clinicalData || null,
                             metadata: parsedOriginal.metadata || null
                         }

@@ -28,7 +28,7 @@ export default function AIChatbot({ activeScanInfo, isLocalized, externalTrigger
         {
             id: 1,
             sender: 'ai',
-            text: 'Hello! I am your Cardiac MRI AI Assistant powered by Google Gemini.\n\nClick "Assess Viability" below or ask any question regarding your loaded DICOM/NIfTI scan, LV localization, or scar assessment.',
+            text: 'Hello! I am your Cardiac MRI AI Assistant.\n\nRun Segmentation on your scan, then ask me to interpret the model output in clear clinical terms.',
             sources: [],
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         }
@@ -38,10 +38,9 @@ export default function AIChatbot({ activeScanInfo, isLocalized, externalTrigger
     const inputRef = useRef(null);
 
     const quickPrompts = [
-        "Assess myocardial viability for this scan",
-        "Explain the localized LV region",
-        "Assess slice contrast & ROI quality",
-        "Summarize scan metadata & clinical metrics"
+        "Explain the AI segmentation output in plain clinical terms",
+        "Summarize the infarction burden and No-Reflow findings",
+        "Interpret the active slice segmentation results"
     ];
 
     useEffect(() => {
