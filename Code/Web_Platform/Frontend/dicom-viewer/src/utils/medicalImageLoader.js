@@ -400,6 +400,7 @@ export function assembleDicomSeries(items, seriesName) {
                 ww: first.ww,
                 imageOrientationPatient: first.imageOrientationPatient,
                 imagePositionPatient: first.imagePositionPatient,
+                pixelSpacing: first.pixelSpacing,
             };
         }
         const t = Math.max(0, Math.min(timeFrameIndex, group.items.length - 1));
@@ -413,6 +414,7 @@ export function assembleDicomSeries(items, seriesName) {
             ww: item.ww ?? first.ww,
             imageOrientationPatient: item.imageOrientationPatient || first.imageOrientationPatient,
             imagePositionPatient: item.imagePositionPatient || first.imagePositionPatient,
+            pixelSpacing: item.pixelSpacing || first.pixelSpacing,
         };
     };
 

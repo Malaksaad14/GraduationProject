@@ -24,7 +24,9 @@ import {
     FolderOpen,
     Folder,
     ShieldCheck,
-    Layers
+    Layers,
+    Ruler,
+    Trash2
 } from 'lucide-react';
 import { localizeDicom, localizeNifti, predictDicom, predictNifti, uploadDicom, uploadNifti, healthCheck } from '../api';
 import {
@@ -238,7 +240,9 @@ export default function MedicalViewer() {
     const [rotation, setRotation] = useState(0); // 0, 90, 180, 270
     const [isDraggingPan, setIsDraggingPan] = useState(false);
     const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
-    const [activeTool, setActiveTool] = useState('pan'); // 'pan' | 'window' | 'zoom'
+    const [activeTool, setActiveTool] = useState('pan'); // 'pan' | 'window' | 'zoom' | 'ruler'
+    const [rulerMeasurements, setRulerMeasurements] = useState([]); // [{ id, sliceIndex, x1, y1, x2, y2, distMm, distPx, hasPhysicalSpacing }]
+    const [activeRulerDraft, setActiveRulerDraft] = useState(null); // { x1, y1, x2, y2 }
 
     // ── UI / Split View State ──────────────────────────────────────────────────
     const [isSplitView, setIsSplitView] = useState(false);
@@ -470,6 +474,8 @@ export default function MedicalViewer() {
         setIsBrushMode(false);
         setBrushMaskData(null);
         setBrushHistory([]);
+        setRulerMeasurements([]);
+        setActiveRulerDraft(null);
 
         // Restore cached localized view if available
         if (series.localizedResult) {
@@ -1062,7 +1068,54 @@ export default function MedicalViewer() {
         }
     };
 
-    // ── Pan / Zoom / Window Level Mouse Handlers ──────────────────────────────
+    // ── Ruler Distance Calculation (DICOM PixelSpacing / NIfTI pixDims) ───────
+    const computeRulerDistance = useCallback((x1, y1, x2, y2) => {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const distPx = Math.hypot(dx, dy);
+
+        let rowSpacingMm = null;
+        let colSpacingMm = null;
+
+        if (parsedOriginal) {
+            const sliceInfo = parsedOriginal.getSliceInfo
+                ? parsedOriginal.getSliceInfo(currentSlice, currentTimeFrame)
+                : null;
+
+            if (sliceInfo?.pixelSpacing) {
+                const parts = String(sliceInfo.pixelSpacing)
+                    .split(/[\\,/\s]+/)
+                    .map(Number)
+                    .filter((n) => Number.isFinite(n) && n > 0);
+                if (parts.length >= 2) {
+                    // DICOM PixelSpacing is [rowSpacing, colSpacing]
+                    rowSpacingMm = parts[0];
+                    colSpacingMm = parts[1];
+                }
+            }
+
+            if (rowSpacingMm === null && parsedOriginal.metadata?.VoxelSizes) {
+                const m = String(parsedOriginal.metadata.VoxelSizes).match(/([\d.]+)\s*×\s*([\d.]+)/);
+                if (m) {
+                    const sx = parseFloat(m[1]);
+                    const sy = parseFloat(m[2]);
+                    if (sx > 0 && sy > 0) {
+                        colSpacingMm = sx;
+                        rowSpacingMm = sy;
+                    }
+                }
+            }
+        }
+
+        const hasPhysicalSpacing = rowSpacingMm !== null && colSpacingMm !== null;
+        const distMm = hasPhysicalSpacing
+            ? Math.hypot(dx * colSpacingMm, dy * rowSpacingMm)
+            : null;
+
+        return { distMm, distPx, hasPhysicalSpacing };
+    }, [parsedOriginal, currentSlice, currentTimeFrame]);
+
+    // ── Pan / Zoom / Window Level / Ruler Mouse Handlers ──────────────────────
     const handleMouseDown = (e) => {
         if (!parsedOriginal) return;
         if (isBrushMode) {
@@ -1076,6 +1129,20 @@ export default function MedicalViewer() {
             }
             setIsBrushDrawing(true);
             paintBrush(e.clientX, e.clientY);
+            return;
+        }
+        if (activeTool === 'ruler') {
+            const coords = getCanvasImageCoords(
+                e.clientX,
+                e.clientY,
+                origCanvasRef.current,
+                activeSliceCols,
+                activeSliceRows,
+                rotation
+            );
+            if (coords) {
+                setActiveRulerDraft({ x1: coords.px, y1: coords.py, x2: coords.px, y2: coords.py });
+            }
             return;
         }
         setIsDraggingPan(true);
@@ -1127,6 +1194,13 @@ export default function MedicalViewer() {
             return;
         }
 
+        if (activeTool === 'ruler' && activeRulerDraft) {
+            if (origCoords) {
+                setActiveRulerDraft((prev) => prev ? { ...prev, x2: origCoords.px, y2: origCoords.py } : null);
+            }
+            return;
+        }
+
         if (!isDraggingPan) return;
 
         const dx = e.clientX - dragStart.x;
@@ -1145,6 +1219,25 @@ export default function MedicalViewer() {
     };
 
     const handleMouseUp = () => {
+        if (activeTool === 'ruler' && activeRulerDraft) {
+            const { x1, y1, x2, y2 } = activeRulerDraft;
+            if (Math.hypot(x2 - x1, y2 - y1) >= 2) {
+                const metrics = computeRulerDistance(x1, y1, x2, y2);
+                setRulerMeasurements((prev) => [
+                    ...prev,
+                    {
+                        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                        sliceIndex: currentSlice,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        ...metrics,
+                    },
+                ]);
+            }
+            setActiveRulerDraft(null);
+        }
         setIsDraggingPan(false);
         setIsBrushDrawing(false);
     };
@@ -1873,6 +1966,25 @@ export default function MedicalViewer() {
                         >
                             <Sun className="w-3.5 h-3.5" />
                         </button>
+                        <button
+                            onClick={() => {
+                                setIsBrushMode(false);
+                                setActiveTool('ruler');
+                            }}
+                            className={`p-1.5 transition cursor-pointer border-l border-white/8 ${activeTool === 'ruler' && !isBrushMode ? 'bg-amber-500/25 text-amber-300' : 'text-white/35 hover:text-white/70'}`}
+                            title="Ruler / Distance Measurement (mm)"
+                        >
+                            <Ruler className="w-3.5 h-3.5" />
+                        </button>
+                        {rulerMeasurements.some((m) => m.sliceIndex === currentSlice) && (
+                            <button
+                                onClick={() => setRulerMeasurements((prev) => prev.filter((m) => m.sliceIndex !== currentSlice))}
+                                className="p-1.5 transition cursor-pointer border-l border-white/8 text-rose-400/70 hover:text-rose-300 hover:bg-rose-500/10"
+                                title="Clear measurements on this slice"
+                            >
+                                <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                        )}
                     </div>
 
                     <div className="h-5 w-px bg-white/8 flex-shrink-0" />
@@ -2257,6 +2369,99 @@ export default function MedicalViewer() {
                                                 pointerEvents: 'none'
                                             }}
                                         />
+                                    )}
+                                    {/* Ruler / Distance Measurements SVG Overlay */}
+                                    {(rulerMeasurements.some((m) => m.sliceIndex === currentSlice) || activeRulerDraft) && (
+                                        <svg
+                                            viewBox={`0 0 ${activeSliceCols} ${activeSliceRows}`}
+                                            style={{
+                                                position: 'absolute',
+                                                top: 0,
+                                                left: 0,
+                                                width: '100%',
+                                                height: '100%',
+                                                pointerEvents: 'none',
+                                                overflow: 'visible'
+                                            }}
+                                        >
+                                            {rulerMeasurements
+                                                .filter((m) => m.sliceIndex === currentSlice)
+                                                .map((m) => {
+                                                    const mx = (m.x1 + m.x2) / 2;
+                                                    const my = (m.y1 + m.y2) / 2;
+                                                    const label = m.hasPhysicalSpacing && m.distMm !== null
+                                                        ? `${m.distMm.toFixed(1)} mm`
+                                                        : `${m.distPx.toFixed(1)} px`;
+                                                    const strokeW = Math.max(0.8, activeSliceCols / 220);
+                                                    const fontSize = Math.max(5, activeSliceCols / 32);
+                                                    return (
+                                                        <g key={m.id}>
+                                                            <line
+                                                                x1={m.x1} y1={m.y1} x2={m.x2} y2={m.y2}
+                                                                stroke="#fbbf24"
+                                                                strokeWidth={strokeW}
+                                                                strokeLinecap="round"
+                                                            />
+                                                            <circle cx={m.x1} cy={m.y1} r={strokeW * 1.4} fill="#fbbf24" />
+                                                            <circle cx={m.x2} cy={m.y2} r={strokeW * 1.4} fill="#fbbf24" />
+                                                            <text
+                                                                x={mx}
+                                                                y={my - strokeW * 2}
+                                                                fill="#fde68a"
+                                                                stroke="#000000"
+                                                                strokeWidth={strokeW * 0.45}
+                                                                paintOrder="stroke"
+                                                                fontSize={fontSize}
+                                                                fontFamily="monospace"
+                                                                fontWeight="bold"
+                                                                textAnchor="middle"
+                                                                transform={`rotate(${-rotation} ${mx} ${my})`}
+                                                            >
+                                                                {label}
+                                                            </text>
+                                                        </g>
+                                                    );
+                                                })}
+                                            {activeRulerDraft && (() => {
+                                                const { x1, y1, x2, y2 } = activeRulerDraft;
+                                                const mx = (x1 + x2) / 2;
+                                                const my = (y1 + y2) / 2;
+                                                const draftMetrics = computeRulerDistance(x1, y1, x2, y2);
+                                                const label = draftMetrics.hasPhysicalSpacing && draftMetrics.distMm !== null
+                                                    ? `${draftMetrics.distMm.toFixed(1)} mm`
+                                                    : `${draftMetrics.distPx.toFixed(1)} px`;
+                                                const strokeW = Math.max(0.8, activeSliceCols / 220);
+                                                const fontSize = Math.max(5, activeSliceCols / 32);
+                                                return (
+                                                    <g>
+                                                        <line
+                                                            x1={x1} y1={y1} x2={x2} y2={y2}
+                                                            stroke="#38bdf8"
+                                                            strokeWidth={strokeW}
+                                                            strokeDasharray={`${strokeW * 2} ${strokeW * 1.5}`}
+                                                            strokeLinecap="round"
+                                                        />
+                                                        <circle cx={x1} cy={y1} r={strokeW * 1.4} fill="#38bdf8" />
+                                                        <circle cx={x2} cy={y2} r={strokeW * 1.4} fill="#38bdf8" />
+                                                        <text
+                                                            x={mx}
+                                                            y={my - strokeW * 2}
+                                                            fill="#bae6fd"
+                                                            stroke="#000000"
+                                                            strokeWidth={strokeW * 0.45}
+                                                            paintOrder="stroke"
+                                                            fontSize={fontSize}
+                                                            fontFamily="monospace"
+                                                            fontWeight="bold"
+                                                            textAnchor="middle"
+                                                            transform={`rotate(${-rotation} ${mx} ${my})`}
+                                                        >
+                                                            {label}
+                                                        </text>
+                                                    </g>
+                                                );
+                                            })()}
+                                        </svg>
                                     )}
                                 </div>
                             </div>
